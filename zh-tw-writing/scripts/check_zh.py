@@ -43,10 +43,17 @@ CODE = "§"  # 程式碼的佔位字元
 UNITS = (r"[kMGT]Wh|Wh|[kMGT]W|W|kV|VDC|VAC|V|mA|[kMG]Hz|Hz|[kKMGT]bps|bps|[KMGTP]iB|[KMGTP]B"
          r"|ms|μs|ns|mm|cm|km|kg|nm|dBm|dB|rpm|fps")
 NUM = r"\d+(?:\.\d+)?"
+# 問句標題：有問號、以「嗎」「呢」結尾，或用了口語的問法（會不會、夠不夠這類「A 不 A」，有沒有、什麼、怎麼、哪些）。
+# 「如何」是常見的書面標題（如何申請），不列入。「動不動」「時不時」「得不得了」是慣用語，
+# 「功能不能使用」「所得不得扣除」是跨詞碰巧湊成「A 不 A」，都不是問句
+HEADING_QUESTION = r"[？?]|[嗎呢]\s*$|(" + CJK + r")不\1|有沒有|什麼|怎麼|怎樣|哪(?:些|一|個|裡|種|家|位|兒)"
+HEADING_NOT_QUESTION = r"動不動|時不時|得不得了|不得不|功能不能|性能不能|可能不能|所得不得"
+# 常見問題一節底下的子標題本身就是提問，不提醒（SKILL.md 第二節）
+FAQ_HEADING = r"常見問題|常見問答|問與答|問答集|FAQ|Q\s*&\s*A"
 
-# 一個段落、表格儲存格或標題。kind：prose（內文）、table、caption（圖說）、heading
+# 一個段落、表格儲存格或標題。kind：prose（內文）、table、thead（表頭）、caption（圖說）、heading
 # lines 是每個字元所在的原始行號，用來讓提醒指到命中的那一行；沒有時用 line（段落開頭）
-Seg = collections.namedtuple("Seg", "text kind section line lines")
+Seg = collections.namedtuple("Seg", "text kind section line lines level", defaults=(None,))  # level：標題的層級
 
 # YAML frontmatter：開頭的 --- 下一行必須是「欄位:」，避免把開頭的分隔線當成 frontmatter
 FRONTMATTER = "(?:" + chr(0xFEFF) + ")?---[ \\t]*\\n(?=[ \\t]*[\\w-]+[ \\t]*:).*?\\n(?:---|\\.\\.\\.)[ \\t]*(?=\\n|\\Z)"
@@ -247,7 +254,8 @@ def segs_from_markdown(text):
             segs.append(Seg(t, "prose", section, buf[0][1], where))
             buf = []
 
-    for i, line in enumerate(text.splitlines(), 1):
+    lines = text.splitlines()
+    for i, line in enumerate(lines, 1):
         s = line.strip()
         h = re.match(r"^(#{1,6})\s+(.*?)\s*#*$", s)
         if h:
@@ -255,15 +263,21 @@ def segs_from_markdown(text):
             title = clean_inline(h.group(2))
             if len(h.group(1)) <= 3:
                 section = title
-            segs.append(Seg(title, "heading", section, i, None))
+            segs.append(Seg(title, "heading", section, i, None, len(h.group(1))))
             continue
         if s.startswith("|"):
             flush()
             if not re.fullmatch(r"[|:\-\s]+", s):
+                # 表格的第一列、下一行又是分隔列（|---|）時，這一列是表頭。
+                # 表格中間用「| - | - |」表示缺值的列不算分隔列
+                prev = lines[i - 2].strip() if i >= 2 else ""
+                nxt = lines[i].strip() if i < len(lines) else ""
+                head = (not prev.startswith("|") and nxt.startswith("|") and "-" in nxt
+                        and re.fullmatch(r"[|:\-\s]+", nxt))
                 for cell in s.strip("|").split("|"):
                     cell = clean_inline(cell)
                     if cell:
-                        segs.append(Seg(cell, "table", section, i, None))
+                        segs.append(Seg(cell, "thead" if head else "table", section, i, None))
             continue
         if not s or s.startswith(("![", "<", ">")) or re.match(r"^([-*_]\s*){3,}$", s):
             flush()
@@ -345,10 +359,15 @@ class _Extractor(html.parser.HTMLParser):
         return any(e[1] for e in self.stack)
 
     def _kind(self):
-        for e in reversed(self.stack):
-            t = e[0]
+        for i in range(len(self.stack) - 1, -1, -1):
+            t = self.stack[i][0]
             if t in ("td", "th"):
-                return "table"
+                head = t == "th"
+                for e in reversed(self.stack[:i]):  # 只看最近一層表格，表頭裡的巢狀表格不算表頭
+                    if e[0] == "table":
+                        break
+                    head = head or e[0] == "thead"
+                return "thead" if head else "table"
             if t in ("figcaption", "caption"):
                 return "caption"
             if re.fullmatch(r"h[1-6]", t):
@@ -377,7 +396,8 @@ class _Extractor(html.parser.HTMLParser):
         if t and t != CODE:
             if self.buf_kind == "heading" and self.buf_heading_level <= 3:
                 self.section = t
-            self.segs.append(Seg(t, self.buf_kind, self.section, where[0], where))
+            level = self.buf_heading_level if self.buf_kind == "heading" else None
+            self.segs.append(Seg(t, self.buf_kind, self.section, where[0], where, level))
 
     def _implied_end(self, tag):
         """HTML 允許省略 </li>、</td>、</p> 等結束標籤，新的同類元素開始時，先關掉前一個。"""
@@ -679,7 +699,7 @@ def analyze(raw, html_mode=False, lo=2.8, hi=4.0, source=None):
     psegs = [s for s in segs if has_chinese(s.text)]                       # 標點、用語、AI 腔
     rsegs = [s for s in psegs if s.kind == "prose" and is_chinese_prose(s.text)]  # 句子節奏
     kinds = collections.Counter(s.kind for s in psegs)
-    rep.say(f"檢查範圍：內文 {kinds['prose']} 段、表格 {kinds['table']} 格、圖說 {kinds['caption']} 則、"
+    rep.say(f"檢查範圍：內文 {kinds['prose']} 段、表格 {kinds['table'] + kinds['thead']} 格、圖說 {kinds['caption']} 則、"
             f"標題 {kinds['heading']} 個（句子節奏只看內文，標點、用語與 AI 腔看全部）")
     if html_mode and total:
         sk, code = skipped
@@ -695,7 +715,7 @@ def analyze(raw, html_mode=False, lo=2.8, hi=4.0, source=None):
         rep.say("找不到中文內容（中文比例低於 30% 的段落與程式碼不列入）。")
     else:
         check_rhythm(rep, rsegs, lo, hi)
-        check_ai(rep, psegs, labels)
+        check_ai(rep, psegs, labels, faq_headings(segs))
         # 單位只看數字與英文，表格裡只寫「30kW」的儲存格也要檢查，但略過英文段落（例如參考文獻）
         usegs = [s for s in segs if has_chinese(s.text) or ratio_cjk(s.text)[1] < 8]
         check_punct(rep, psegs, usegs)
@@ -778,7 +798,7 @@ def check_rhythm(rep, rsegs, lo, hi):
             run = []
     if len(run) >= 3:
         runs.append(run)
-    rep.show("rhythm.short_run", "連續 3 句以上無逗號的短句",
+    rep.show("rhythm.short_run", "連續 3 句以上無逗號的短句，講同一件事時才需要合併",
              [(line_of(r[0][0], r[0][1]), loc(r[0][0], r[0][1]) + " / ".join(x[2][:22] for x in r)) for r in runs])
     longs = []
     for s, a, x, r in sents:
@@ -788,7 +808,23 @@ def check_rhythm(rep, rsegs, lo, hi):
     rep.show("rhythm.long", "較長的句子（超過 6 個逗號或 150 字，可考慮拆開，但長度本身不一定是問題）", longs)
 
 
-def check_ai(rep, psegs, labels):
+def faq_headings(segs):
+    """標題含「常見問題」「FAQ」的那一節底下、層級更低的標題，回傳它們的 id。"""
+    faq, out = None, set()
+    for s in segs:
+        if s.kind != "heading":
+            continue
+        lv = s.level or 9
+        if faq is not None and lv <= faq:
+            faq = None
+        if faq is None and re.search(FAQ_HEADING, s.text, re.I):
+            faq = lv
+        elif faq is not None:
+            out.add(id(s))
+    return out
+
+
+def check_ai(rep, psegs, labels, faq=frozenset()):
     phrases = load_phrases()
     rep.say("\n【AI 腔】")
     if not any(phrases.values()):
@@ -817,6 +853,15 @@ def check_ai(rep, psegs, labels):
         rep.show("ai.contrast", "「不是…而是…」用了不只一次", contrast)
     if len(labels) >= 3:
         rep.show("ai.bold_label", "「**粗體標籤：**說明」格式的條列（SKILL.md 第二節不建議，可改成完整句子或段落）", labels)
+    heads = []
+    for s in psegs:
+        if s.kind not in ("heading", "thead") or id(s) in faq:
+            continue
+        q = re.sub(HEADING_NOT_QUESTION, lambda m: FILL * len(m.group()), without_quotes(s.text))
+        if re.search(HEADING_QUESTION, q):
+            heads.append((s.line, f"{'標題' if s.kind == 'heading' else '表頭'}：{loc(s)}{s.text[:40]}"))
+    rep.show("ai.heading", "標題或表頭可能用了問句（只是提醒：標題與表頭用書面語的詞組，見 SKILL.md 第二節。"
+             "引用別人的標題照原文，「常見問題」「FAQ」一節底下的題目不列入）", heads)
 
 
 def check_punct(rep, psegs, usegs):
@@ -1355,7 +1400,7 @@ SUMMARY = [
     ("句子節奏", [("rhythm.low_para", "比例偏低的段落"), ("rhythm.section", "比例偏離的節"),
               ("rhythm.short_run", "連續短句"), ("rhythm.long", "較長的句子")]),
     ("AI 腔", [("ai.strong", "強提示"), ("ai.source", "需要來源"), ("ai.weak_dense", "弱提示密集"),
-              ("ai.contrast", "不是…而是"), ("ai.bold_label", "粗體標籤條列")]),
+              ("ai.contrast", "不是…而是"), ("ai.bold_label", "粗體標籤條列"), ("ai.heading", "標題問句")]),
     ("標點", [("punct.semicolon", "分號"), ("punct.dash_multi", "破折號過多"), ("punct.dash_form", "破折號寫法"),
             ("punct.dash_single", "單一的—"), ("punct.interpunct", "間隔號"), ("punct.halfwidth", "半形標點"),
             ("punct.quotes", "引號"), ("punct.cjk_space", "中英空格"), ("punct.unit", "數字單位空格"),
